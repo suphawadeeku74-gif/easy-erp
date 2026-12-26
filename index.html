@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Easy ERP</title>
+<style>
+:root{--bg:#f5f7f6;--card:#fff;--ink:#1d2b28;--mute:#6b7c77;--line:#dde5e2;--main:#0f766e;--bad:#b42318}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,"Noto Sans Thai",Tahoma,sans-serif;background:var(--bg);color:var(--ink)}
+header{background:var(--main);color:#fff;padding:12px 20px;font-size:20px;font-weight:700}
+nav{display:flex;flex-wrap:wrap;gap:4px;padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line)}
+button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:6px;padding:6px 12px;cursor:pointer}
+button.on,button.pri{background:var(--main);border-color:var(--main);color:#fff}
+main{padding:16px;max-width:1100px;margin:auto}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px;overflow-x:auto}
+h2{font-size:17px;margin:0 0 12px}
+form,.row{display:flex;flex-wrap:wrap;gap:8px;align-items:end}
+label{display:flex;flex-direction:column;font-size:13px;color:var(--mute);gap:2px}
+input,select{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;min-width:120px}
+.full{flex-basis:100%}
+table{width:100%;border-collapse:collapse}th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+th{font-size:13px;color:var(--mute)}.n{text-align:right;font-variant-numeric:tabular-nums}
+tr.sum td{font-weight:700;border-top:2px solid var(--ink)}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:16px}
+.cards section{margin:0}.cards b{font-size:22px;display:block}
+.note{color:var(--mute);font-size:13px}.bad{color:var(--bad)}
+</style>
+</head>
+<body>
+<header>Easy ERP</header>
+<nav id="nav"></nav>
+<main id="main"></main>
+<script>
+"use strict";
+const KEY="easyErp.v1";
+const BASE_ACC=[["1100","เงินสด/ธนาคาร","A"],["1200","ลูกหนี้การค้า","A"],["1310","วัตถุดิบ","A"],["1320","สินค้าสำเร็จรูป","A"],["2100","เจ้าหนี้การค้า","L"],["2200","ค่าแรง/โสหุ้ยค้างจ่าย","L"],["3100","ทุน","E"],["4100","รายได้จากการขาย","R"],["5100","ต้นทุนขาย","X"],["5200","ค่าใช้จ่ายในการขายและบริหาร","X"]];
+const TYPES={A:"สินทรัพย์",L:"หนี้สิน",E:"ส่วนของเจ้าของ",R:"รายได้",X:"ค่าใช้จ่าย"};
+const blank=()=>({items:[],docs:[],accounts:[],seq:0});
+const sat=v=>Math.round(Number(v)*100);           // เงินคิดเป็นสตางค์
+const q4=v=>Math.round(Number(v)*10000)/10000;    // จำนวนทศนิยม 4 ตำแหน่ง
+const accounts=db=>BASE_ACC.concat(db.accounts).sort((a,b)=>a[0].localeCompare(b[0]));
+
+/* คำนวณทุกอย่างจากเอกสาร เรียงตามวันที่ -> สต็อก (ถัวเฉลี่ยเคลื่อนที่) + สมุดรายวัน */
+function compute(db){
+  const stock={},moves=[],journal=[];
+  db.items.forEach(i=>stock[i.code]={qty:0,val:0});
+  const inv=code=>db.items.find(i=>i.code===code).type==="RM"?"1310":"1320";
+  const move=(d,code,qtyIn,valIn)=>{
+    const s=stock[code];
+    s.qty=q4(s.qty+qtyIn);s.val+=valIn;
+    moves.push({date:d.date,doc:d.no,code,qty:qtyIn,val:valIn,bqty:s.qty,bval:s.val});
+  };
+  const issue=(d,code,qty)=>{
+    const s=stock[code];
+    if(!s)throw new Error("ไม่พบสินค้า "+code);
+    if(qty>s.qty+1e-9)throw new Error(`${d.no} (${d.date}): สต็อก ${code} ไม่พอ คงเหลือ ${s.qty} ต้องการ ${qty}`);
+    const cost=qty===s.qty?s.val:Math.round(s.val*qty/s.qty);
+    move(d,code,-qty,-cost);return cost;
+  };
+  const post=(d,lines)=>{lines=lines.filter(l=>l[1]||l[2]);if(lines.length)journal.push({date:d.date,doc:d.no,memo:d.memo||"",lines})};
+  [...db.docs].sort((a,b)=>a.date.localeCompare(b.date)||a.id-b.id).forEach(d=>{
+    if(d.kind==="buy"){
+      const amt=Math.round(d.qty*sat(d.price));
+      move(d,d.code,d.qty,amt);post(d,[[inv(d.code),amt,0],[d.pay,0,amt]]);
+    }else if(d.kind==="sell"){
+      const rev=Math.round(d.qty*sat(d.price)),cost=issue(d,d.code,d.qty);
+      post(d,[[d.pay,rev,0],["4100",0,rev],["5100",cost,0],[inv(d.code),0,cost]]);
+    }else if(d.kind==="make"){
+      const credit={};let total=0;
+      d.lines.forEach(l=>{const c=issue(d,l.code,l.qty);const a=inv(l.code);credit[a]=(credit[a]||0)+c;total+=c});
+      const conv=sat(d.labor)+sat(d.oh);
+      d.material=total;d.total=total+conv;
+      move(d,d.code,d.qty,d.total);
+      post(d,[[inv(d.code),d.total,0],...Object.entries(credit).map(([a,c])=>[a,0,c]),["2200",0,conv]]);
+    }else if(d.kind==="gl"){
+      const amt=sat(d.amount);post(d,[[d.dr,amt,0],[d.cr,0,amt]]);
+    }
+  });
+  return {stock,moves,journal};
+}
+function balances(journal,from,to){
+  const b={};
+  journal.forEach(e=>{if((from&&e.date<from)||(to&&e.date>to))return;
+    e.lines.forEach(([a,dr,cr])=>{b[a]=(b[a]||0)+dr-cr})});
+  return b;
+}
+if(typeof module!=="undefined")module.exports={compute,balances,blank,sat};
+
+if(typeof document!=="undefined"){
+let db;
+try{db=JSON.parse(localStorage.getItem(KEY))||blank()}catch(e){db=blank()}
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const money=v=>(v/100).toLocaleString("th-TH",{minimumFractionDigits:2,maximumFractionDigits:2});
+const num=v=>v.toLocaleString("th-TH",{maximumFractionDigits:4});
+const today=()=>new Date(Date.now()-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,10);
+let tab="home",from="",to="",card="",acc="1100",makeRows=1;
+
+function save(next){               // ตรวจว่าคำนวณได้ก่อนบันทึก
+  try{compute(next)}catch(e){alert(e.message);return false}
+  db=next;
+  try{localStorage.setItem(KEY,JSON.stringify(db))}catch(e){alert("บันทึกลงเบราว์เซอร์ไม่ได้ กรุณาสำรองข้อมูลเป็นไฟล์")}
+  render();return true;
+}
+const clone=()=>JSON.parse(JSON.stringify(db));
+const addDoc=d=>{const n=clone();n.seq++;d.id=n.seq;
+  d.no={buy:"PO",sell:"SO",make:"PD",gl:"JV"}[d.kind]+"-"+String(n.seq).padStart(4,"0");n.docs.push(d);return save(n)};
+
+const table=(head,rows,sum)=>`<table><thead><tr>${head.map(h=>`<th class="${h[1]||""}">${h[0]}</th>`).join("")}</tr></thead><tbody>${
+  rows.length?rows.map(r=>`<tr>${r.map((c,i)=>`<td class="${head[i][1]||""}">${c}</td>`).join("")}</tr>`).join(""):`<tr><td colspan="${head.length}" class="note">ยังไม่มีข้อมูล</td></tr>`
+}${sum?`<tr class="sum">${sum.map((c,i)=>`<td class="${head[i][1]||""}">${c}</td>`).join("")}</tr>`:""}</tbody></table>`;
+const sec=(t,h)=>`<section><h2>${t}</h2>${h}</section>`;
+const field=(l,n,type="text",extra="")=>`<label>${l}<input name="${n}" type="${type}" ${extra}></label>`;
+const select=(l,n,opts,sel)=>`<label>${l}<select name="${n}" required>${opts.map(([v,t])=>`<option value="${esc(v)}" ${v===sel?"selected":""}>${esc(t)}</option>`).join("")}</select></label>`;
+const itemOpts=type=>db.items.filter(i=>!type||i.type===type).map(i=>[i.code,i.code+" "+i.name]);
+const accOpts=()=>accounts(db).map(a=>[a[0],a[0]+" "+a[1]]);
+const dateF=()=>field("วันที่","date","date",`value="${today()}" required`);
+const qtyF=(l,n)=>field(l,n,"number",'min="0.0001" step="0.0001" required');
+const amtF=(l,n,extra="required")=>field(l,n,"number",`min="0" step="0.01" ${extra}`);
+const btn='<button class="pri">บันทึก</button>';
+const del=(k,v)=>`<button data-del="${k}" data-v="${esc(v)}">ลบ</button>`;
+const docs=k=>db.docs.filter(d=>d.kind===k).sort((a,b)=>b.date.localeCompare(a.date)||b.id-a.id);
+const itemName=c=>esc(c+" "+(db.items.find(i=>i.code===c)||{}).name);
+const period=()=>`<div class="row"><label>ตั้งแต่<input type="date" id="from" value="${from}"></label><label>ถึง<input type="date" id="to" value="${to}"></label><button data-act="csv">ส่งออกตารางเป็น CSV</button></div><br>`;
+
+const PAGES={
+home:["ภาพรวม",r=>{
+  const b=balances(r.journal),v=c=>b[c]||0;
+  const rev=-v("4100"),cogs=v("5100");
+  return `<div class="cards">${[["เงินสด/ธนาคาร",v("1100")],["มูลค่าสต็อก",v("1310")+v("1320")],["ลูกหนี้",v("1200")],["เจ้าหนี้",-v("2100")],["ยอดขายสะสม",rev],["กำไรขั้นต้น",rev-cogs]].map(([t,x])=>sec(t,`<b>${money(x)}</b>`)).join("")}</div>`
+  +sec("ข้อมูลของคุณ",`<p class="note">ข้อมูลเก็บในเบราว์เซอร์เครื่องนี้เท่านั้น ไม่ได้อัปโหลดขึ้น GitHub ควรสำรองไฟล์เป็นประจำ</p><div class="row"><button data-act="backup">สำรองข้อมูล (JSON)</button><label>กู้คืนจากไฟล์<input type="file" id="restore" accept=".json"></label><button data-act="sample">ใส่ข้อมูลตัวอย่าง</button><button data-act="wipe">ล้างข้อมูลทั้งหมด</button></div>`)}],
+items:["สินค้า",r=>sec("เพิ่มสินค้า",`<form data-f="item">${field("รหัส","code","text","required")}${field("ชื่อ","name","text","required")}${select("ประเภท","type",[["RM","วัตถุดิบ"],["FG","สินค้าสำเร็จรูป"]])}${field("หน่วย","unit","text",'required value="ชิ้น"')}${btn}</form>`)
+  +sec("สต็อกคงเหลือ",table([["รหัส"],["ชื่อ"],["ประเภท"],["หน่วย"],["คงเหลือ","n"],["ต้นทุน/หน่วย","n"],["มูลค่า","n"],[""]],
+    db.items.map(i=>{const s=r.stock[i.code];return [esc(i.code),esc(i.name),i.type==="RM"?"วัตถุดิบ":"สำเร็จรูป",esc(i.unit),num(s.qty),s.qty?money(s.val/s.qty):"-",money(s.val),del("item",i.code)]}),
+    ["รวม","","","","","",money(Object.values(r.stock).reduce((a,s)=>a+s.val,0)),""]))
+  +sec("Stock Card",`<label>เลือกสินค้า<select id="card"><option value="">-- เลือก --</option>${itemOpts().map(([v,t])=>`<option value="${esc(v)}" ${v===card?"selected":""}>${esc(t)}</option>`).join("")}</select></label>`
+    +table([["วันที่"],["เอกสาร"],["รับ","n"],["จ่าย","n"],["มูลค่า","n"],["คงเหลือ","n"],["มูลค่าคงเหลือ","n"]],
+    r.moves.filter(m=>m.code===card).map(m=>[m.date,m.doc,m.qty>0?num(m.qty):"",m.qty<0?num(-m.qty):"",money(m.val),num(m.bqty),money(m.bval)])))],
+buy:["ซื้อ",()=>sec("รับสินค้าเข้า (ซื้อ)",db.items.length?`<form data-f="buy">${dateF()}${select("สินค้า","code",itemOpts())}${qtyF("จำนวน","qty")}${amtF("ราคา/หน่วย","price")}${select("ชำระด้วย","pay",[["1100","เงินสด"],["2100","เครดิต (เจ้าหนี้)"]])}${field("หมายเหตุ","memo")}${btn}</form>`:'<p class="note">เพิ่มสินค้าในเมนู "สินค้า" ก่อน</p>')
+  +sec("รายการซื้อ",table([["วันที่"],["เลขที่"],["สินค้า"],["จำนวน","n"],["ราคา","n"],["รวม","n"],[""]],
+    docs("buy").map(d=>[d.date,d.no,itemName(d.code),num(d.qty),money(sat(d.price)),money(Math.round(d.qty*sat(d.price))),del("doc",d.id)])))],
+make:["ผลิต",r=>{compute(db);const fg=itemOpts("FG"),rm=itemOpts();
+  return sec("ใบสั่งผลิต",fg.length&&itemOpts("RM").length?`<form data-f="make">${dateF()}${select("ผลิตสินค้า","code",fg)}${qtyF("จำนวนที่ได้","qty")}${amtF("ค่าแรง (บาท)","labor",'value="0" required')}${amtF("โสหุ้ย (บาท)","oh",'value="0" required')}${field("หมายเหตุ","memo")}<div class="full" id="bom">${Array.from({length:makeRows},bomRow).join("")}</div><button type="button" data-act="row">+ วัตถุดิบ</button>${btn}</form>`:'<p class="note">ต้องมีสินค้าสำเร็จรูปและวัตถุดิบอย่างน้อยอย่างละ 1 รายการ</p>')
+  +sec("ต้นทุนการผลิต",table([["วันที่"],["เลขที่"],["สินค้า"],["จำนวน","n"],["วัตถุดิบ","n"],["ค่าแรง","n"],["โสหุ้ย","n"],["ต้นทุนรวม","n"],["ต้นทุน/หน่วย","n"],[""]],
+    docs("make").map(d=>[d.date,d.no,itemName(d.code),num(d.qty),money(d.material),money(sat(d.labor)),money(sat(d.oh)),money(d.total),money(d.total/d.qty),del("doc",d.id)])))}],
+sell:["ขาย",r=>sec("ขายสินค้า",db.items.length?`<form data-f="sell">${dateF()}${select("สินค้า","code",itemOpts())}${qtyF("จำนวน","qty")}${amtF("ราคาขาย/หน่วย","price")}${select("รับชำระ","pay",[["1100","เงินสด"],["1200","เครดิต (ลูกหนี้)"]])}${field("หมายเหตุ","memo")}${btn}</form>`:'<p class="note">เพิ่มสินค้าก่อน</p>')
+  +sec("รายการขาย",table([["วันที่"],["เลขที่"],["สินค้า"],["จำนวน","n"],["ยอดขาย","n"],["ต้นทุนขาย","n"],["กำไรขั้นต้น","n"],[""]],
+    docs("sell").map(d=>{const s=Math.round(d.qty*sat(d.price)),c=-(r.moves.find(m=>m.doc===d.no)||{val:0}).val;return [d.date,d.no,itemName(d.code),num(d.qty),money(s),money(c),money(s-c),del("doc",d.id)]})))],
+gl:["สมุดรายวัน",r=>sec("บันทึกรายการ (ลงทุน รับ/จ่ายชำระ ค่าใช้จ่าย)",`<form data-f="gl">${dateF()}${select("เดบิต","dr",accOpts(),"5200")}${select("เครดิต","cr",accOpts(),"1100")}${amtF("จำนวนเงิน","amount",'required')}${field("คำอธิบาย","memo")}${btn}</form><p class="note">บัญชีสต็อก (1310, 1320) ควรเคลื่อนไหวผ่านเมนูซื้อ/ผลิต/ขายเท่านั้น</p>`)
+  +sec("เพิ่มบัญชี",`<form data-f="acc">${field("เลขบัญชี","code","text","required")}${field("ชื่อบัญชี","name","text","required")}${select("หมวด","type",Object.entries(TYPES))}${btn}</form>`)
+  +sec("รายการที่บันทึกเอง",table([["วันที่"],["เลขที่"],["เดบิต"],["เครดิต"],["จำนวน","n"],["คำอธิบาย"],[""]],docs("gl").map(d=>[d.date,d.no,esc(d.dr),esc(d.cr),money(sat(d.amount)),esc(d.memo),del("doc",d.id)])))],
+ledger:["แยกประเภท",r=>{let bal=0,open=0;const rows=[];
+  r.journal.forEach(e=>e.lines.forEach(([a,dr,cr])=>{if(a!==acc||(to&&e.date>to))return;bal+=dr-cr;
+    if(from&&e.date<from){open=bal;return}rows.push([e.date,e.doc,esc(e.memo),dr?money(dr):"",cr?money(cr):"",money(bal)])}));
+  if(from)rows.unshift([from,"","ยอดยกมา","","",money(open)]);
+  return sec("บัญชีแยกประเภท",period()+`<label>บัญชี<select id="acc">${accOpts().map(([v,t])=>`<option value="${esc(v)}" ${v===acc?"selected":""}>${esc(t)}</option>`).join("")}</select></label>`+table([["วันที่"],["เอกสาร"],["คำอธิบาย"],["เดบิต","n"],["เครดิต","n"],["คงเหลือ (Dr+)","n"]],rows))}],
+fs:["งบการเงิน",r=>{
+  const A=accounts(db),asOf=balances(r.journal,"",to),per=balances(r.journal,from,to);
+  const list=(b,t,sign)=>A.filter(a=>a[2]===t&&b[a[0]]).map(a=>[esc(a[0]+" "+a[1]),money(sign*b[a[0]])]);
+  const tot=(b,t,sign)=>sign*A.filter(a=>a[2]===t).reduce((s,a)=>s+(b[a[0]]||0),0);
+  const H=[["รายการ"],["จำนวนเงิน","n"]];
+  const rev=tot(per,"R",-1),exp=tot(per,"X",1),profit=tot(asOf,"R",-1)-tot(asOf,"X",1);
+  const tb=A.filter(a=>asOf[a[0]]);
+  const sumSide=s=>money(tb.reduce((t,a)=>t+Math.max(0,s*asOf[a[0]]),0));
+  return sec("งวดรายงาน",period())
+  +sec("งบกำไรขาดทุน",table(H,[...list(per,"R",-1),...list(per,"X",1)],["กำไร(ขาดทุน)สุทธิ",money(rev-exp)]))
+  +sec("งบแสดงฐานะการเงิน (ณ วันที่ \"ถึง\")",table(H,list(asOf,"A",1),["รวมสินทรัพย์",money(tot(asOf,"A",1))])
+    +table(H,[...list(asOf,"L",-1),...list(asOf,"E",-1),["กำไร(ขาดทุน)สะสม",money(profit)]],["รวมหนี้สินและส่วนของเจ้าของ",money(tot(asOf,"L",-1)+tot(asOf,"E",-1)+profit)]))
+  +sec("งบทดลอง (ณ วันที่ \"ถึง\")",table([["บัญชี"],["เดบิต","n"],["เครดิต","n"]],tb.map(a=>[esc(a[0]+" "+a[1]),asOf[a[0]]>0?money(asOf[a[0]]):"",asOf[a[0]]<0?money(-asOf[a[0]]):""]),["รวม",sumSide(1),sumSide(-1)]))}]
+};
+function bomRow(){return `<div class="row bom">${select("วัตถุดิบ/ส่วนประกอบ","mcode",itemOpts("RM"))}${qtyF("ปริมาณที่ใช้","mqty")}</div>`}
+function render(){
+  $("#nav").innerHTML=Object.entries(PAGES).map(([k,p])=>`<button data-tab="${k}" class="${k===tab?"on":""}">${p[0]}</button>`).join("");
+  $("#main").innerHTML=PAGES[tab][1](compute(db));
+}
+function download(name,text,type){const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();URL.revokeObjectURL(a.href)}
+function csv(){
+  const cell=c=>{let t=c.textContent.trim();if(/^[=+\-@]/.test(t)&&!/^-?[\d,.]+$/.test(t))t="'"+t;return '"'+t.replace(/"/g,'""')+'"'};
+  const out=[...document.querySelectorAll("main table")].map(t=>[...t.rows].map(r=>[...r.cells].map(cell).join(",")).join("\r\n")).join("\r\n\r\n");
+  download(`easy-erp-${tab}-${today()}.csv`,"\ufeff"+out,"text/csv");
+}
+function sample(){
+  const d=today(),n=blank();
+  n.items=[{code:"RM001",name:"ผ้าฝ้าย",type:"RM",unit:"เมตร"},{code:"FG001",name:"เสื้อยืด",type:"FG",unit:"ตัว"}];
+  n.docs=[{kind:"gl",dr:"1100",cr:"3100",amount:100000,memo:"เงินลงทุน"},
+    {kind:"buy",code:"RM001",qty:200,price:60,pay:"1100"},{kind:"buy",code:"RM001",qty:100,price:75,pay:"2100"},
+    {kind:"make",code:"FG001",qty:100,labor:2500,oh:1500,lines:[{code:"RM001",qty:150}]},
+    {kind:"sell",code:"FG001",qty:60,price:199,pay:"1100"}].map((x,i)=>({...x,date:d,id:i+1,no:{gl:"JV",buy:"PO",make:"PD",sell:"SO"}[x.kind]+"-000"+(i+1)}));
+  n.seq=5;save(n);
+}
+document.addEventListener("click",e=>{
+  const t=e.target.closest("button");if(!t)return;
+  if(t.dataset.tab){tab=t.dataset.tab;makeRows=1;render()}
+  else if(t.dataset.del){
+    if(!confirm("ยืนยันลบรายการนี้?"))return;
+    const n=clone(),v=t.dataset.v;
+    if(t.dataset.del==="doc")n.docs=n.docs.filter(d=>d.id!==Number(v));
+    else{if(n.docs.some(d=>d.code===v||(d.lines||[]).some(l=>l.code===v)))return alert("ลบไม่ได้ สินค้านี้มีรายการเคลื่อนไหวแล้ว");n.items=n.items.filter(i=>i.code!==v)}
+    save(n);
+  }
+  else if(t.dataset.act==="row"){makeRows++;$("#bom").insertAdjacentHTML("beforeend",bomRow())}
+  else if(t.dataset.act==="csv")csv();
+  else if(t.dataset.act==="backup")download(`easy-erp-backup-${today()}.json`,JSON.stringify(db),"application/json");
+  else if(t.dataset.act==="sample"){if(!db.docs.length&&!db.items.length||confirm("ข้อมูลเดิมจะถูกแทนที่ ดำเนินการต่อ?"))sample()}
+  else if(t.dataset.act==="wipe"){if(confirm("ล้างข้อมูลทั้งหมด? กู้คืนไม่ได้ถ้าไม่ได้สำรองไว้"))save(blank())}
+});
+document.addEventListener("change",e=>{
+  const t=e.target;
+  if(t.id==="from"){from=t.value;render()}else if(t.id==="to"){to=t.value;render()}
+  else if(t.id==="card"){card=t.value;render()}else if(t.id==="acc"){acc=t.value;render()}
+  else if(t.id==="restore"&&t.files[0])t.files[0].text().then(s=>{
+    try{const n=JSON.parse(s);if(!Array.isArray(n.items)||!Array.isArray(n.docs)||!Array.isArray(n.accounts))throw 0;
+      compute(n);if(confirm("แทนที่ข้อมูลปัจจุบันด้วยไฟล์นี้?"))save(n)}catch(x){alert("ไฟล์สำรองไม่ถูกต้อง")}
+  });
+});
+document.addEventListener("submit",e=>{
+  e.preventDefault();
+  const f=e.target,kind=f.dataset.f,d=Object.fromEntries(new FormData(f));
+  if(kind==="item"){const n=clone();d.code=d.code.trim();
+    if(!d.code||n.items.some(i=>i.code===d.code))return alert("รหัสสินค้าซ้ำหรือว่าง");n.items.push(d);save(n)}
+  else if(kind==="acc"){const n=clone();d.code=d.code.trim();
+    if(!d.code||accounts(n).some(a=>a[0]===d.code))return alert("เลขบัญชีซ้ำหรือว่าง");n.accounts.push([d.code,d.name,d.type]);save(n)}
+  else{
+    d.kind=kind;
+    if(d.qty!==undefined)d.qty=q4(d.qty);
+    if(kind==="gl"&&d.dr===d.cr)return alert("บัญชีเดบิตและเครดิตต้องต่างกัน");
+    if(kind==="make"){const c=[...f.querySelectorAll('[name="mcode"]')],q=[...f.querySelectorAll('[name="mqty"]')];
+      d.lines=c.map((x,i)=>({code:x.value,qty:q4(q[i].value)}));delete d.mcode;delete d.mqty}
+    if(addDoc(d))makeRows=1;
+  }
+});
+render();
+}
+</script>
+</body>
+</html>
