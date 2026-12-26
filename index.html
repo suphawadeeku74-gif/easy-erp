@@ -90,7 +90,7 @@ let db;
 try{db=JSON.parse(localStorage.getItem(KEY))||blank()}catch(e){db=blank()}
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const money=v=>(v/100).toLocaleString("th-TH",{minimumFractionDigits:2,maximumFractionDigits:2});
+const money=v=>(v/100||0).toLocaleString("th-TH",{minimumFractionDigits:2,maximumFractionDigits:2});
 const num=v=>v.toLocaleString("th-TH",{maximumFractionDigits:4});
 const today=()=>new Date(Date.now()-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,10);
 let tab="home",from="",to="",card="",acc="1100",makeRows=1;
